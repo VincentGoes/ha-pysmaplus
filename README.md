@@ -43,4 +43,11 @@ pysmaplus:
 
 This omits the `bindingaddr` option and uses the library's default binding to all interfaces. The setting applies to all Energy Meter / SHM2 multicast connections, including when adding devices. Restart Home Assistant after changing it. If omitted or set to `false`, only network adapters enabled in Home Assistant are used.
 
+# Publishing a HACS release
+
+In your GitHub repository, go to **Actions → Publish HACS release → Run
+workflow** and select `main`. The workflow publishes a release tagged with the
+version in `custom_components/pysmaplus/manifest.json` and attaches
+`ha-pysmaplus.zip` for HACS. For the next release, update both `manifest.json`
+and `.version` on `main` before running the workflow again.
 
