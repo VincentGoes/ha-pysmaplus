@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
+from asyncio import CancelledError
 from datetime import timedelta
 import logging
 from typing import TYPE_CHECKING, Any
 import pysmaplus as pysma
+import voluptuous as vol
 from pysmaplus import Device
+from pysmaplus.device_speedwire import SMAspeedwireINV
 from homeassistant.components import network
 
 from homeassistant.config_entries import ConfigEntry
@@ -22,13 +24,16 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from .services import setup_services
 
 from .const import (
     CONF_GROUP,
     CONF_ACCESS,
+    CONF_ENERGY_METER_BIND_TO_ALL_INTERFACES,
     CONF_SCAN_INTERVAL,
     CONF_DEVICE,
     CONF_RETRIES,
@@ -46,9 +51,49 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+CONFIG_SCHEMA = vol.Schema(
+    {
+        DOMAIN: vol.Schema(
+            {vol.Optional(CONF_ENERGY_METER_BIND_TO_ALL_INTERFACES, default=False): cv.boolean}
+        )
+    },
+    extra=vol.ALLOW_EXTRA,
+)
 
-async def _create_sma_device(hass: HomeAssistant, data: dict[str, Any]) -> Device:
-    """Creates and configures a pysmaplus device object without establishing a session."""
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up global options from configuration.yaml."""
+    conf = config.get(DOMAIN) or {}
+    hass.data.setdefault(DOMAIN, {})[CONF_ENERGY_METER_BIND_TO_ALL_INTERFACES] = conf.get(CONF_ENERGY_METER_BIND_TO_ALL_INTERFACES, False)
+    return True
+
+
+async def _async_close_device(sma: Device) -> None:
+    """Close a session, including an interrupted classic Speedwire query."""
+    if not isinstance(sma, SMAspeedwireINV):
+        await sma.close_session()
+        return
+
+    # pysma-plus 0.5.7 leaves the old protocol installed after close_session().
+    # Stop its pending query before logoff so retries cannot overlap the next poll.
+    transport, protocol = sma._transport, sma._protocol
+    if protocol is not None:
+        if protocol.future is not None:
+            protocol.future.cancel()
+            protocol.future = None
+        if protocol._commandFuture is not None:
+            protocol._commandFuture.cancel()
+    try:
+        await sma.close_session()
+    finally:
+        if transport is not None and not transport.is_closing():
+            transport.close()
+        sma._transport = None
+        sma._protocol = None
+
+
+async def getPysmaInstance(hass: HomeAssistant, data: dict[str, Any]) -> Device:
+    """Returns a pysma Instance"""
     url = None
     session = None
     if data[CONF_ACCESS] == "speedwireinv" or data[CONF_ACCESS] == "speedwireinvV2":
@@ -80,91 +125,66 @@ async def _create_sma_device(hass: HomeAssistant, data: dict[str, Any]) -> Devic
 
     # Options for Speedwire
     if am == "speedwireinv":
-        # set_options replaces the entire dict, so build it in one call
-        options: dict = {"overallTimeout": 15}  # default 5s is too tight; inverters take 3-5s
         retries = data.get(CONF_RETRIES, 0)
-        if (retries > 0):
-            _LOGGER.info(f"Login retries: {retries}")
+        options = {"overallTimeout": 15}
+        if retries > 0:
             options["loginRetries"] = retries
         sma.set_options(options)
 
     # Adding Bindingaddresses for energy meter multicast
-    if am == "speedwireem":
+    if am == "speedwireem" and not hass.data.get(DOMAIN, {}).get(CONF_ENERGY_METER_BIND_TO_ALL_INTERFACES, False):
         addrs = []
         adapters = await network.async_get_adapters(hass)
         for adapter in adapters:
+            if not adapter["enabled"]:
+                continue
             for ip_info in adapter["ipv4"]:
                 addrs.append(ip_info["address"])
         _LOGGER.info("Binding Addr: " + ",".join(addrs))
         sma.set_options({"bindingaddr": ",".join(addrs)})
+    try:
+        await sma.new_session()
+    except (Exception, CancelledError):
+        if am == "speedwireinv":
+            await _async_close_device(sma)
+        raise
     return sma
-
-
-async def getPysmaInstance(hass: HomeAssistant, data: dict[str, Any]) -> Device:
-    """Returns a connected pysma Instance."""
-    sma = await _create_sma_device(hass, data)
-    last_exc = None
-    for attempt in range(3):
-        try:
-            await sma.new_session()
-            return sma
-        except Exception as exc:
-            last_exc = exc
-            if attempt < 2:
-                _LOGGER.warning(f"Session attempt {attempt + 1}/3 failed ({type(exc).__name__}: {exc}), retrying in 3s...")
-                await asyncio.sleep(3)
-    raise last_exc
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up sma from a config entry."""
-    sma = await _create_sma_device(hass, entry.data)
-    sma_device_info = None
-    sensor_def = None
-    last_exc = None
-
-    for attempt in range(5):
-        try:
+    access = entry.data[CONF_ACCESS]
+    device_id = entry.data[CONF_DEVICE]
+    classic_speedwire = access == "speedwireinv"
+    sma = None
+    try:
+        sma = await getPysmaInstance(hass, entry.data)
+        if not classic_speedwire:
             await sma.new_session()
-            device_list = await sma.device_list()
-            sma_device_info = device_list[entry.data[CONF_DEVICE]]
-            _LOGGER.info(
-                f"Device info: name={sma_device_info.name}, type={sma_device_info.type}, serial={sma_device_info.serial}"
+        device_list = await sma.device_list()
+        if classic_speedwire and (
+            (identity := device_list.get(device_id)) is None
+            or identity.name == "Unknown type (0)"
+            or identity.type == "Unknown device (0)"
+        ):
+            raise pysma.exceptions.SmaReadException(
+                "Classic Speedwire has not returned the inverter's identity"
             )
-            # On a cold boot the inverter sometimes returns SusyId=0 ("Unknown device (0)").
-            # Retry so we get the real device info and the correct sensor list.
-            if "Unknown" in (sma_device_info.name or "") or "Unknown" in (sma_device_info.type or ""):
-                raise Exception(
-                    f"Incomplete device info returned ({sma_device_info.name}/{sma_device_info.type}), will retry"
-                )
-            sensor_def = await sma.get_sensors(entry.data[CONF_DEVICE])
-            _LOGGER.info(
-                f"Setup successful, {len(sensor_def)} sensors loaded: "
-                + ", ".join(s.name for s in sensor_def)
-            )
-            last_exc = None
-            break
-        except Exception as exc:
-            last_exc = exc
-            _LOGGER.warning(f"Setup attempt {attempt + 1}/5 failed ({type(exc).__name__}: {exc}), retrying in 10s...")
-            try:
-                await sma.close_session()
-            except Exception:
-                pass
-            # pysmaplus close_session() has a typo (_trasport vs _transport) that
-            # leaves the transport reference alive. Clear both attrs so a fresh
-            # endpoint is created for the next attempt (no leftover Speedwire slot).
-            for _attr in ("_transport", "_protocol"):
-                try:
-                    setattr(sma, _attr, None)
-                except Exception:
-                    pass
-            if attempt < 4:
-                await asyncio.sleep(10)
-                sma = await _create_sma_device(hass, entry.data)
-
-    if last_exc is not None:
-        raise ConfigEntryNotReady from last_exc
+        sma_device_info = device_list[device_id]
+        sensor_def = await sma.get_sensors(device_id)
+    except (
+        pysma.exceptions.SmaReadException,
+        pysma.exceptions.SmaConnectionException,
+        pysma.exceptions.SmaMulticastReceiveException,
+        TimeoutError,
+    ) as exc:
+        if classic_speedwire and sma is not None:
+            await _async_close_device(sma)
+        raise ConfigEntryNotReady(str(exc)) from exc
+    except (Exception, CancelledError):
+        if classic_speedwire and sma is not None:
+            await _async_close_device(sma)
+        raise
 
     if TYPE_CHECKING:
         assert entry.unique_id
@@ -174,94 +194,69 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         #        configuration_url=url,
         configuration_url=None,
         identifiers={(DOMAIN, entry.unique_id)},
-        manufacturer=sma_device_info.manufacturer,
-        model=sma_device_info.type,
+        manufacturer=(
+            str(sma_device_info.manufacturer)
+            if sma_device_info.manufacturer is not None
+            else None
+        ),
+        model=str(sma_device_info.type),
         name=sma_device_info.name,
         sw_version=sma_device_info.sw_version,
     )
 
-    consecutive_failures = 0
+    scan_interval = entry.options.get(CONF_SCAN_INTERVAL, entry.data[CONF_SCAN_INTERVAL])
+    retry_delay = 0
 
-    # Define the coordinator
     async def async_update_data():
         """Update the used SMA sensors."""
-        nonlocal sma, consecutive_failures
+        nonlocal retry_delay
         try:
-            _LOGGER.info(f"Update pysma {entry.data[CONF_HOST]}/{entry.data[CONF_ACCESS]}/{entry.data[CONF_DEVICE]}")
-            await sma.read(sensor_def, entry.data[CONF_DEVICE])
-            consecutive_failures = 0
+            if retry_delay:
+                await sma.new_session()
+            await sma.read(sensor_def, device_id)
+            if isinstance(sma, SMAspeedwireINV) and not sma.known_sensors():
+                raise pysma.exceptions.SmaReadException(
+                    "Classic Speedwire returned no sensor data"
+                )
         except (
+            pysma.exceptions.SmaAuthenticationException,
             pysma.exceptions.SmaReadException,
             pysma.exceptions.SmaConnectionException,
-            TimeoutError
+            TimeoutError,
         ) as exc:
-            _LOGGER.warning(f"Update Failed {type(exc)} {entry.data[CONF_HOST]}/{entry.data[CONF_ACCESS]}/{entry.data[CONF_DEVICE]}, attempting reconnect...")
-            try:
-                try:
-                    await sma.close_session()
-                except Exception:
-                    pass
-                # pysmaplus close_session() has a typo (_trasport vs _transport) that
-                # leaves the transport reference alive, causing zombie socket sends.
-                # Clear both attrs so the new session starts from a clean state.
-                for _attr in ("_transport", "_protocol"):
-                    try:
-                        setattr(sma, _attr, None)
-                    except Exception:
-                        pass
-                # Give the inverter 2 s to release its session slot after logoff,
-                # reducing interference from in-flight retransmit packets.
-                await asyncio.sleep(2)
-                sma = await getPysmaInstance(hass, entry.data)
-                if entry.entry_id in hass.data.get(DOMAIN, {}):
-                    hass.data[DOMAIN][entry.entry_id][PYSMA_OBJECT] = sma
-                await sma.read(sensor_def, entry.data[CONF_DEVICE])
-                _LOGGER.info(f"Reconnect successful {entry.data[CONF_HOST]}/{entry.data[CONF_ACCESS]}/{entry.data[CONF_DEVICE]}")
-                consecutive_failures = 0
-            except Exception as reconnect_exc:
-                consecutive_failures += 1
-                _LOGGER.warning(f"Reconnect also failed ({consecutive_failures}) {type(reconnect_exc)} {entry.data[CONF_HOST]}/{entry.data[CONF_ACCESS]}/{entry.data[CONF_DEVICE]}")
-                _LOGGER.warning(exc, exc_info=True)
-                if consecutive_failures >= 3:
-                    _LOGGER.warning(f"Scheduling config entry reload after {consecutive_failures} consecutive failures {entry.data[CONF_HOST]}")
-                    consecutive_failures = 0
-                    hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
-                raise UpdateFailed(exc) from exc
-        except Exception as e:
-            _LOGGER.warning(f"Update Failed. Unfetched Exception {type(e)} {entry.data[CONF_HOST]}/{entry.data[CONF_ACCESS]}/{entry.data[CONF_DEVICE]}")
-
-
-
-    interval = timedelta(
-        seconds=entry.options.get(CONF_SCAN_INTERVAL, entry.data[CONF_SCAN_INTERVAL])
-    )
+            if classic_speedwire:
+                retry_delay = min(
+                    retry_delay * 2 or max(1, scan_interval), max(900, scan_interval)
+                )
+                await _async_close_device(sma)
+                raise UpdateFailed(
+                    f"Classic Speedwire update failed for {device_id}: {exc or type(exc).__name__}; "
+                    f"retry in {retry_delay}s",
+                    retry_after=retry_delay,
+                ) from exc
+            _LOGGER.warning("SMA update failed for %s/%s: %s", access, device_id, exc)
+            raise UpdateFailed(exc) from exc
+        retry_delay = 0
 
     coordinator = DataUpdateCoordinator(
         hass,
         _LOGGER,
         name="pysmaplus",
         update_method=async_update_data,
-        update_interval=interval,
+        update_interval=timedelta(seconds=scan_interval),
+        always_update=True,
     )
 
     try:
         await coordinator.async_config_entry_first_refresh()
     except ConfigEntryNotReady:
-        await sma.close_session()
+        await _async_close_device(sma)
         raise
 
     # Ensure we logout on shutdown
     async def async_close_session(event):
         """Close the session."""
-        await sma.close_session()
-        # Clear the transport/protocol refs (close_session() typo leaves them
-        # alive) so the Speedwire slot is released cleanly before shutdown and
-        # does not collide with the next HA start's new session.
-        for _attr in ("_transport", "_protocol"):
-            try:
-                setattr(sma, _attr, None)
-            except Exception:
-                pass
+        await _async_close_device(sma)
 
     remove_stop_listener = hass.bus.async_listen_once(
         EVENT_HOMEASSISTANT_STOP, async_close_session
@@ -279,13 +274,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    # The first coordinator refresh ran before entities were subscribed, so they
-    # never received a callback.  Refresh again now so all entities immediately
-    # get fresh data pushed via the coordinator, instead of waiting scan_interval
-    # seconds and showing stale/unavailable state restored from the DB.
-    await coordinator.async_refresh()
-
     setup_services(hass)
 
     return True
@@ -296,12 +284,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         data = hass.data[DOMAIN].pop(entry.entry_id)
-        await data[PYSMA_OBJECT].close_session()
-        for _attr in ("_transport", "_protocol"):
-            try:
-                setattr(data[PYSMA_OBJECT], _attr, None)
-            except Exception:
-                pass
+        await _async_close_device(data[PYSMA_OBJECT])
         data[PYSMA_REMOVE_LISTENER]()
 
     return unload_ok
